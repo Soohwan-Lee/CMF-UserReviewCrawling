@@ -147,6 +147,35 @@ def _get_review_frame(page):
             frame = None
     return frame
 
+def _scroll_to_review_and_wait_iframe(page, timeout_ms: int = 20000):
+    # 리뷰 섹션으로 스크롤 유도 (지연 로딩 대응)
+    start = time.time()
+    targets = [
+        "#ifrmReview", "#prdReview", "#prdReviewStar", "text=리뷰 보기", "text=상품평",
+    ]
+    while (time.time() - start) * 1000 < timeout_ms:
+        try:
+            for sel in targets:
+                try:
+                    loc = page.locator(sel)
+                    if loc and loc.count() > 0 and loc.first.is_visible():
+                        loc.first.scroll_into_view_if_needed()
+                        time.sleep(0.2)
+                except Exception:
+                    continue
+            # 아래로 조금씩 스크롤
+            page.mouse.wheel(0, 1500)
+        except Exception:
+            pass
+        # iframe 등장 확인
+        try:
+            if page.query_selector("iframe#ifrmReview"):
+                return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
 def _click_all_more_in_frame(frame):
     # 리뷰 본문 펼치기 위한 더보기 일괄 클릭
     for _ in range(3):
@@ -410,8 +439,44 @@ def get_structured_reviews(page, target_count: int):
     if not frame:
         # 리뷰 탭/버튼을 눌러 프레임이 로드되게 유도한 뒤 재시도
         open_review_list(page)
+        # 스크롤하여 지연 로딩 유도
+        _scroll_to_review_and_wait_iframe(page, timeout_ms=25000)
         frame = _get_review_frame(page)
     if not frame:
+        # iframe src를 직접 열어 파싱 시도
+        try:
+            el = page.query_selector("iframe#ifrmReview")
+            src = el.get_attribute("src") if el else None
+        except Exception:
+            src = None
+        if src:
+            try:
+                from urllib.parse import urljoin
+                abs_url = urljoin(page.url, src)
+                new_page = page.context.new_page()
+                new_page.goto(abs_url, wait_until="domcontentloaded", timeout=45000)
+                # 프레임 페이지에서 직접 동일 로직 적용
+                try:
+                    new_page.wait_for_selector("ul#review-list li, li[id^='review']", timeout=15000)
+                except Exception:
+                    pass
+                # Frame이 아닌 Page이므로 frame 대신 page를 흉내내는 어댑터
+                class _PageLike:
+                    def __init__(self, p):
+                        self.p = p
+                    def locator(self, sel):
+                        return self.p.locator(sel)
+                    def query_selector_all(self, sel):
+                        return self.p.query_selector_all(sel)
+                adapter = _PageLike(new_page)
+                results = _collect_from_iframe_items(adapter, target_count)
+                try:
+                    new_page.close()
+                except Exception:
+                    pass
+                return results[:target_count]
+            except Exception:
+                pass
         return []
     return _paginate_and_collect(frame, target_count)
 
